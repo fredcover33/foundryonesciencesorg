@@ -578,9 +578,9 @@ textarea {
       <input type="text" id="diagnosisInput" maxlength="200" placeholder="e.g. Type 2 diabetes with diabetic nephropathy, stage 3 CKD" oninput="countChars('diagnosisInput','wc_diag',0,200)">
       <div class="wc-wrap" id="wc_diag"></div>
     </div>
-    <!-- athenahealth (2026-11-29; Fred ruled two optional fields, patient id and visit id). Hidden unless this
-         browser has the athenahealth switch on (_athenaOn), so a physician who is not on athenahealth sees no
-         change. POST /consultation/athena/chart {athena_patient_id} (athena_routes.py handle_athena_chart). Neither
+    <!-- athenahealth (2026-11-29; Fred ruled two optional fields, patient id and visit id). Hidden unless the
+         engine answers that this sign-in's practice is the athenahealth practice (_athenaAsk, GET
+         /consultation/athena/status), so a physician who is not on athenahealth sees no change. POST /consultation/athena/chart {athena_patient_id} (athena_routes.py handle_athena_chart). Neither
          id is part of the intake that is submitted, and neither is stored by this page. -->
     <div class="field" id="athena-intake" style="display:none;">
       <label>athenahealth
@@ -919,7 +919,8 @@ textarea {
           <p id="cn-remind-msg" class="cn-action-msg" style="display:none;"></p>
           <!-- athenahealth (2026-11-29): file the signed Chart Note to the visit. POST /consultation/athena/chart-note
                {case_uuid, athena_patient_id, athena_visit_id} (athena_routes.py handle_athena_chart_note). Shown only
-               with the athenahealth switch on and a signed submission on record (_cnAthenaBlock). The engine sends the
+               when the engine has answered that this sign-in may use athenahealth (_athenaAsk) and a signed
+               submission is on record (_cnAthenaBlock). The engine sends the
                signed PDF and no codes, and does not file the same Chart Note to a visit twice. -->
           <div id="cn-athena" style="display:none;margin-top:1.25rem;">
             <div class="grid-2">
@@ -2222,15 +2223,19 @@ function _cnErrorRecordedWords(b,where){
 // Two physician actions, both through _cnFetch (the intake's Bearer token):
 //   POST /consultation/athena/chart        {athena_patient_id}                         → athenaPull()
 //   POST /consultation/athena/chart-note   {case_uuid, athena_patient_id, athena_visit_id} → athenaFile()
-// The switch: the athenahealth fields are hidden unless this browser's localStorage carries mrs_athena=on, set by
-// opening the page once with ?athena=on and cleared with ?athena=off. The flag is the only thing stored; the two
-// IDs live in the inputs and in _athenaByCase for this page load, and are never stored. If
-// localStorage cannot be read or written the switch reads as off.
+//   GET  /consultation/athena/status       → _athenaAsk(), once after every sign-in
+// The switch (Fred ruled 2026-11-29, "that's got to be on there permanently"): the engine decides. After sign-in
+// the page asks GET /athena/status and shows the athenahealth fields only when the answer is 200 with
+// enabled===true, which the engine gives only to the practice the athenahealth connection is set up for
+// (athena_routes.py handle_athena_status). So the fields follow the sign-in on any browser and nothing is stored
+// in the browser: not the switch, and not the two IDs, which live in the inputs and in _athenaByCase for this page
+// load. Any other answer, or no answer, leaves the fields hidden and writes the reason to the browser console;
+// an engine that could not check is never shown as "on".
 // The engine decides everything else and this page shows its answer: 404 athena_not_enabled until the deployment
 // is configured, 403 athena_not_your_practice for another practice, 400 for an ID that is not 1 to 12 digits,
 // 409 chart_note_not_signed, 502 with athenahealth's own text. Nothing is retried.
 const _ATHENA_ID=/^[0-9]{1,12}$/;
-const _ATHENA_FLAG='mrs_athena';
+let _athenaEnabled=false;   // the engine's last answer for THIS sign-in; false until it answers, and after sign-out
 // The IDs typed at intake are remembered for this page load against the case the engine minted for that intake
 // (_athenaRemember, called by runPipeline on 202), and offered on the Chart Note page only for that same case
 // (_cnAthenaBlock). A different case always opens with both boxes empty, so one patient's IDs are never offered
@@ -2238,19 +2243,28 @@ const _ATHENA_FLAG='mrs_athena';
 let _athenaByCase={};    // case_uuid (lower case) -> {patient, visit}
 let _athenaShownFor=null; // the case_uuid the Chart Note page's two boxes currently belong to
 
-function _athenaOn(){
-  try{return window.localStorage.getItem(_ATHENA_FLAG)==='on';}catch(e){return false;}
-}
+function _athenaOn(){return _athenaEnabled===true;}
 
-function _athenaReadSwitch(){
-  let q=null;
-  try{q=new URLSearchParams(window.location.search).get('athena');}catch(e){q=null;}
-  try{
-    if(q==='on'){window.localStorage.setItem(_ATHENA_FLAG,'on');}
-    else if(q==='off'){window.localStorage.removeItem(_ATHENA_FLAG);}
-  }catch(e){}
+function _athenaShow(){
+  // The intake's field group, and the Chart Note page's block for whatever case is open, follow the answer.
   const box=document.getElementById('athena-intake');
   if(box){box.style.display=_athenaOn()?'block':'none';}
+  _cnAthenaBlock(_cnCase?_cnCase.submission:null);
+}
+
+async function _athenaAsk(){
+  // _onLoginSuccess: ask the engine once whether this sign-in may use athenahealth.
+  const asked=_idToken;
+  _athenaEnabled=false;_athenaShow();
+  if(!asked){return;}
+  let r=null, why='';
+  try{r=await _cnFetch('/athena/status','GET');}catch(e){why=e.message;}
+  if(_idToken!==asked){return;}   // signed out, or signed in again, while the answer was on its way
+  if(r&&r.status===200&&r.body.enabled===true){_athenaEnabled=true;}
+  else if(r&&r.status===200&&r.body.enabled===false){why='';}   // a plain no: nothing to report
+  else if(r){why='HTTP '+r.status+(r.body.error?' '+String(r.body.error):'');}
+  if(why){console.warn('[athenahealth] the engine did not answer whether this sign-in may use athenahealth; the fields stay hidden. '+why);}
+  _athenaShow();
 }
 
 function _athenaSay(id,text,ok){
@@ -2321,8 +2335,10 @@ function _athenaRemember(caseUuid){
 }
 
 function _athenaReset(){
-  // Sign-out: nothing of one sign-in's patient stays on screen or in memory for the next.
-  _athenaByCase={};_athenaShownFor=null;
+  // Sign-out: nothing of one sign-in's patient stays on screen or in memory for the next, and the next sign-in
+  // starts with the fields hidden until the engine answers for it.
+  _athenaByCase={};_athenaShownFor=null;_athenaEnabled=false;
+  const box=document.getElementById('athena-intake');if(box){box.style.display='none';}
   ['athenaPatientInput','athenaVisitInput','cn-athena-patient','cn-athena-visit'].forEach(function(id){
     const el=document.getElementById(id);if(el){el.value='';}
   });
@@ -2330,7 +2346,7 @@ function _athenaReset(){
 }
 
 function _cnAthenaBlock(sub){
-  // Shown only with the switch on and a signed submission on record (signed_at). The engine decides whether a
+  // Shown only when the engine has said this sign-in may use athenahealth, and a signed submission is on record (signed_at). The engine decides whether a
   // signed PDF exists and answers 409 chart_note_not_signed when it does not.
   const wrap=document.getElementById('cn-athena');
   if(!wrap){return;}
@@ -2373,7 +2389,8 @@ async function athenaFile(){
   say('The engine answered 200 without saying whether the Chart Note was filed (already_filed: '+String(b.already_filed)+'); document '+doc+'.');
 }
 
-_athenaReadSwitch();   // at load: read ?athena=on|off once and show or hide the intake's athenahealth field
+// At load: the first version of this page (7b50189) kept a browser flag, mrs_athena. Nothing reads it now; remove it.
+try{window.localStorage.removeItem('mrs_athena');}catch(e){}
 
 function _cnRemindMsg(text,ok){
   const el=document.getElementById('cn-remind-msg');
@@ -3819,6 +3836,7 @@ function _onLoginSuccess(session){
   _loginError('');
   showScreen('intake-screen');
   showToast('Secure session established. Welcome.');
+  _athenaAsk();   // not awaited: the page opens now and the athenahealth fields appear when the engine answers
   if(_pendingChartNote){const u=_pendingChartNote;_pendingChartNote=null;openChartNote(u);}
   else if(_pendingChartNoteBad!==null){_pendingChartNoteBad=null;openChartNote('');_cnStatus('alert-danger','The link you followed did not carry a Case ID the page can use. Paste the Case ID from the email the engine sent (Case ID: &hellip;) and press Open.');}
   // Companion Solo (Chapter S4): the ?solo=<uuid> link, opened the same way. A page carrying both links opens the Chart Note's.
