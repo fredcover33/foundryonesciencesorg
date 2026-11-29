@@ -578,6 +578,23 @@ textarea {
       <input type="text" id="diagnosisInput" maxlength="200" placeholder="e.g. Type 2 diabetes with diabetic nephropathy, stage 3 CKD" oninput="countChars('diagnosisInput','wc_diag',0,200)">
       <div class="wc-wrap" id="wc_diag"></div>
     </div>
+    <!-- athenahealth (2026-11-29; Fred ruled two optional fields, patient id and visit id). Hidden unless this
+         browser has the athenahealth switch on (_athenaOn), so a physician who is not on athenahealth sees no
+         change. POST /consultation/athena/chart {athena_patient_id} (athena_routes.py handle_athena_chart). Neither
+         id is part of the intake that is submitted, and neither is stored by this page. -->
+    <div class="field" id="athena-intake" style="display:none;">
+      <label>athenahealth
+        <span class="note">Optional. Enter this patient&rsquo;s athenahealth patient ID to pull their conditions and medications into the two boxes below. Review and edit them before you submit. The IDs are used only to reach this patient&rsquo;s chart in athenahealth; they are not sent with this form.</span>
+      </label>
+      <div class="grid-2">
+        <input type="text" id="athenaPatientInput" class="cn-mono" inputmode="numeric" autocomplete="off" maxlength="12" placeholder="athenahealth patient ID">
+        <input type="text" id="athenaVisitInput" class="cn-mono" inputmode="numeric" autocomplete="off" maxlength="12" placeholder="athenahealth visit (encounter) ID">
+      </div>
+      <div style="margin-top:.75rem;">
+        <button type="button" class="btn-back" id="athena-pull-btn" onclick="athenaPull()">Pull from athenahealth</button>
+      </div>
+      <p id="athena-pull-msg" class="cn-action-msg" style="display:none;"></p>
+    </div>
     <div class="field">
       <label>Comorbidities
         <span class="note">One condition per line — include all, even apparently unrelated</span>
@@ -900,6 +917,27 @@ textarea {
             <a href="#" id="cn-where-link" onclick="openSentWaiting();return false;" style="font-size:13.5px;font-weight:600;">Where it stands</a>
           </div>
           <p id="cn-remind-msg" class="cn-action-msg" style="display:none;"></p>
+          <!-- athenahealth (2026-11-29): file the signed Chart Note to the visit. POST /consultation/athena/chart-note
+               {case_uuid, athena_patient_id, athena_visit_id} (athena_routes.py handle_athena_chart_note). Shown only
+               with the athenahealth switch on and a signed submission on record (_cnAthenaBlock). The engine sends the
+               signed PDF and no codes, and does not file the same Chart Note to a visit twice. -->
+          <div id="cn-athena" style="display:none;margin-top:1.25rem;">
+            <div class="grid-2">
+              <div class="field">
+                <label for="cn-athena-patient">athenahealth patient ID</label>
+                <input type="text" id="cn-athena-patient" class="cn-mono" inputmode="numeric" autocomplete="off" maxlength="12">
+              </div>
+              <div class="field">
+                <label for="cn-athena-visit">athenahealth visit (encounter) ID</label>
+                <input type="text" id="cn-athena-visit" class="cn-mono" inputmode="numeric" autocomplete="off" maxlength="12">
+              </div>
+            </div>
+            <div style="display:flex;align-items:center;gap:1rem;flex-wrap:wrap;">
+              <button type="button" class="btn-back" id="cn-athena-btn" onclick="athenaFile()">File to athenahealth</button>
+              <span class="cn-why">Files the signed Chart Note PDF to that visit in athenahealth. No codes are sent.</span>
+            </div>
+            <p id="cn-athena-msg" class="cn-action-msg" style="display:none;"></p>
+          </div>
           <p id="cn-error-top" style="margin-top:1rem;font-size:13.5px;color:var(--red);font-weight:600;display:none;"></p>
         </div>
       </div>
@@ -1513,6 +1551,7 @@ try{
 function _cnReset(){
   // Sign-out: nothing of one sign-in's case stays on screen for the next.
   _swReset();
+  _athenaReset();
   _cnCase=null;_cnAgencyOk=false;_cnMarksUnreadable=false;_cnNoSignals=false;_pendingChartNote=null;_pendingChartNoteBad=null;
   const content=document.getElementById('cn-content');
   content.style.display='none';content.classList.remove('cn-readonly');
@@ -2179,6 +2218,163 @@ function _cnErrorRecordedWords(b,where){
   return 'Whether the email failure was recorded on the row is not in the engine\'s answer (error_recorded: '+String(b.error_recorded)+').';
 }
 
+// ── athenahealth (2026-11-29) ────────────────────────────────────────────────────────────────────────────────
+// Two physician actions, both through _cnFetch (the intake's Bearer token):
+//   POST /consultation/athena/chart        {athena_patient_id}                         → athenaPull()
+//   POST /consultation/athena/chart-note   {case_uuid, athena_patient_id, athena_visit_id} → athenaFile()
+// The switch: the athenahealth fields are hidden unless this browser's localStorage carries mrs_athena=on, set by
+// opening the page once with ?athena=on and cleared with ?athena=off. The flag is the only thing stored; the two
+// IDs live in the inputs and in _athenaByCase for this page load, and are never stored. If
+// localStorage cannot be read or written the switch reads as off.
+// The engine decides everything else and this page shows its answer: 404 athena_not_enabled until the deployment
+// is configured, 403 athena_not_your_practice for another practice, 400 for an ID that is not 1 to 12 digits,
+// 409 chart_note_not_signed, 502 with athenahealth's own text. Nothing is retried.
+const _ATHENA_ID=/^[0-9]{1,12}$/;
+const _ATHENA_FLAG='mrs_athena';
+// The IDs typed at intake are remembered for this page load against the case the engine minted for that intake
+// (_athenaRemember, called by runPipeline on 202), and offered on the Chart Note page only for that same case
+// (_cnAthenaBlock). A different case always opens with both boxes empty, so one patient's IDs are never offered
+// on another patient's Chart Note. Nothing is stored; sign-out clears it (_athenaReset).
+let _athenaByCase={};    // case_uuid (lower case) -> {patient, visit}
+let _athenaShownFor=null; // the case_uuid the Chart Note page's two boxes currently belong to
+
+function _athenaOn(){
+  try{return window.localStorage.getItem(_ATHENA_FLAG)==='on';}catch(e){return false;}
+}
+
+function _athenaReadSwitch(){
+  let q=null;
+  try{q=new URLSearchParams(window.location.search).get('athena');}catch(e){q=null;}
+  try{
+    if(q==='on'){window.localStorage.setItem(_ATHENA_FLAG,'on');}
+    else if(q==='off'){window.localStorage.removeItem(_ATHENA_FLAG);}
+  }catch(e){}
+  const box=document.getElementById('athena-intake');
+  if(box){box.style.display=_athenaOn()?'block':'none';}
+}
+
+function _athenaSay(id,text,ok){
+  const el=document.getElementById(id);
+  el.textContent=text||'';
+  el.className='cn-action-msg'+(ok?' cn-ok':'');
+  el.style.display=text?'block':'none';
+}
+
+function _athenaAnswer(r){
+  // The engine's refusal or failure, in words, from its own answer (athena_routes.py).
+  const b=r.body||{};
+  const code=b.error?String(b.error):('HTTP '+r.status);
+  if(r.status===502&&b.error==='athena_failed'){
+    return 'athenahealth refused the request'+(b.athena_status!==undefined?' ('+String(b.athena_status)+')':'')+': '+(b.message||'(no message in the answer)')+' Nothing was retried.';
+  }
+  return (b.message||'(no message in the answer)')+' ['+code+']';
+}
+
+function _athenaMerge(textareaId,lines){
+  // Adds each line the box does not already hold (compared trimmed, case-insensitive). Never removes or reorders
+  // what the physician typed. Returns how many lines were added.
+  const el=document.getElementById(textareaId);
+  const have=el.value.split('\n').map(s=>s.trim()).filter(Boolean);
+  const seen=new Set(have.map(s=>s.toLowerCase()));
+  let added=0;
+  (Array.isArray(lines)?lines:[]).forEach(function(l){
+    const t=typeof l==='string'?l.trim():'';
+    if(t&&!seen.has(t.toLowerCase())){have.push(t);seen.add(t.toLowerCase());added++;}
+  });
+  el.value=have.join('\n');
+  return added;
+}
+
+async function athenaPull(){
+  const say=(t,ok)=>_athenaSay('athena-pull-msg',t,ok);
+  say('');
+  if(!_idToken){say('Please log in first.');return;}
+  const patient=document.getElementById('athenaPatientInput').value.trim();
+  if(!_ATHENA_ID.test(patient)){say('Enter the athenahealth patient ID: digits only, up to 12.');return;}
+  const btn=document.getElementById('athena-pull-btn');
+  const label=btn.textContent;
+  btn.disabled=true;btn.textContent='Pulling…';
+  let r;
+  try{r=await _cnFetch('/athena/chart','POST',{athena_patient_id:patient});}
+  catch(e){say(e.message);btn.disabled=false;btn.textContent=label;return;}
+  btn.disabled=false;btn.textContent=label;
+  if(r.status!==200){say(_athenaAnswer(r));return;}
+  const b=r.body;
+  if(!Array.isArray(b.comorbidities)||!Array.isArray(b.medications)){
+    say('The engine\'s answer carries no comorbidities or medications list; nothing was filled in.');return;
+  }
+  const c=_athenaMerge('comorbInput',b.comorbidities), m=_athenaMerge('medsInput',b.medications);
+  let text='From athenahealth: '+b.comorbidities.length+' condition'+(b.comorbidities.length===1?'':'s')+' and '+b.medications.length+' medication'+(b.medications.length===1?'':'s')+'; added '+c+' and '+m+' that were not already in the boxes. Review and edit both lists before you submit.';
+  if(Array.isArray(b.more_pages)&&b.more_pages.length){text+=' athenahealth holds more than this first page ('+b.more_pages.join(', ')+'); add anything that is missing.';}
+  if(Array.isArray(b.skipped)&&b.skipped.length){text+=' '+b.skipped.length+' chart entr'+(b.skipped.length===1?'y was':'ies were')+' left out.';}
+  say(text,true);
+}
+
+function _athenaRemember(caseUuid){
+  // runPipeline, on 202: keep what is in the intake's two athenahealth boxes against the new case.
+  if(!_athenaOn()||typeof caseUuid!=='string'||!caseUuid){return;}
+  const patient=document.getElementById('athenaPatientInput').value.trim();
+  const visit=document.getElementById('athenaVisitInput').value.trim();
+  if(_ATHENA_ID.test(patient)||_ATHENA_ID.test(visit)){
+    _athenaByCase[caseUuid.toLowerCase()]={patient:_ATHENA_ID.test(patient)?patient:'',visit:_ATHENA_ID.test(visit)?visit:''};
+  }
+}
+
+function _athenaReset(){
+  // Sign-out: nothing of one sign-in's patient stays on screen or in memory for the next.
+  _athenaByCase={};_athenaShownFor=null;
+  ['athenaPatientInput','athenaVisitInput','cn-athena-patient','cn-athena-visit'].forEach(function(id){
+    const el=document.getElementById(id);if(el){el.value='';}
+  });
+  _athenaSay('athena-pull-msg','');_athenaSay('cn-athena-msg','');
+}
+
+function _cnAthenaBlock(sub){
+  // Shown only with the switch on and a signed submission on record (signed_at). The engine decides whether a
+  // signed PDF exists and answers 409 chart_note_not_signed when it does not.
+  const wrap=document.getElementById('cn-athena');
+  if(!wrap){return;}
+  const show=_athenaOn()&&!!sub&&!!sub.signed_at;
+  wrap.style.display=show?'block':'none';
+  const p=document.getElementById('cn-athena-patient'), v=document.getElementById('cn-athena-visit');
+  const uuid=(_cnCase&&typeof _cnCase.case_uuid==='string')?_cnCase.case_uuid.toLowerCase():null;
+  if(!show||uuid!==_athenaShownFor){
+    // Another case, or no case: both boxes start empty, then take what was typed at intake for THIS case, if anything.
+    p.value='';v.value='';_athenaSay('cn-athena-msg','');
+    _athenaShownFor=show?uuid:null;
+    const kept=(show&&uuid)?_athenaByCase[uuid]:null;
+    if(kept){p.value=kept.patient;v.value=kept.visit;}
+  }
+}
+
+async function athenaFile(){
+  const say=(t,ok)=>_athenaSay('cn-athena-msg',t,ok);
+  say('');
+  if(!_cnCase){say('Open a Chart Note first.');return;}
+  const patient=document.getElementById('cn-athena-patient').value.trim();
+  const visit=document.getElementById('cn-athena-visit').value.trim();
+  if(!_ATHENA_ID.test(patient)){say('Enter the athenahealth patient ID: digits only, up to 12.');return;}
+  if(!_ATHENA_ID.test(visit)){say('Enter the athenahealth visit (encounter) ID: digits only, up to 12.');return;}
+  const btn=document.getElementById('cn-athena-btn');
+  const filedFor=_cnCase.case_uuid;
+  _athenaByCase[String(filedFor).toLowerCase()]={patient:patient,visit:visit};   // so a reload of THIS case's page brings them back
+  const label=btn.textContent;
+  btn.disabled=true;btn.textContent='Filing…';
+  let r;
+  try{r=await _cnFetch('/athena/chart-note','POST',{case_uuid:filedFor,athena_patient_id:patient,athena_visit_id:visit});}
+  catch(e){say(e.message+' Whether athenahealth received the Chart Note is not known; press File again and the engine will check before it sends.');btn.disabled=false;btn.textContent=label;return;}
+  btn.disabled=false;btn.textContent=label;
+  if(!_cnCase||_cnCase.case_uuid!==filedFor){return;}   // another case was opened while this was in flight: its page says nothing of this one
+  if(r.status!==200){say(_athenaAnswer(r));return;}
+  const b=r.body;
+  const doc=(b.athena_encounter_document_id===undefined||b.athena_encounter_document_id===null)?'(no document number in the answer)':String(b.athena_encounter_document_id);
+  if(b.already_filed===true){say('Already on visit '+visit+' in athenahealth as document '+doc+'. Nothing was sent again.',true);return;}
+  if(b.already_filed===false){say('Filed to visit '+visit+' in athenahealth as document '+doc+'.',true);showToast('Chart Note filed to athenahealth');return;}
+  say('The engine answered 200 without saying whether the Chart Note was filed (already_filed: '+String(b.already_filed)+'); document '+doc+'.');
+}
+
+_athenaReadSwitch();   // at load: read ?athena=on|off once and show or hide the intake's athenahealth field
+
 function _cnRemindMsg(text,ok){
   const el=document.getElementById('cn-remind-msg');
   el.textContent=text||'';
@@ -2191,6 +2387,7 @@ function _cnRemindBlock(sub){
   // resubmitted — handler.py _AGENCY_HOLDS) and no reminder went in the last 24 hours by this browser's clock;
   // otherwise disabled, with the reason in words. The engine decides the same way and answers 409 when it differs.
   const wrap=document.getElementById('cn-remind'), btn=document.getElementById('cn-remind-btn'), why=document.getElementById('cn-remind-why');
+  _cnAthenaBlock(sub);   // the athenahealth block follows the same record
   if(!sub){wrap.style.display='none';btn.disabled=true;why.textContent='';return;}
   wrap.style.display='flex';
   const reason=_cnRemindReason(sub);
@@ -3714,6 +3911,7 @@ async function runPipeline(intake) {
   if (res.status === 202) {
     const data = await res.json();
     btn.textContent = 'Submitted ✓';
+    _athenaRemember(data.case_uuid);
     showToast('Case accepted. Results will be emailed to you shortly. Case ID: ' + (data.case_uuid || ''));
   } else {
     let detail = res.status;
