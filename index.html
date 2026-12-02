@@ -1058,6 +1058,10 @@ textarea {
             <div class="alert alert-danger">
               <strong>No patient identifiers.</strong> Do not paste the patient's name, date of birth, address, phone number or insurance number. The Companion reads the clinical wording only.
             </div>
+            <div class="field">
+              <label for="solo-field">Your field <span class="note">Each field's notes are read against that field's own rules.</span></label>
+              <select id="solo-field"></select>
+            </div>
             <div class="grid-2">
               <div class="field">
                 <label for="solo-npi">Your NPI <span class="req">*</span> <span class="note">Ten digits. Filled from the intake form when you have typed it there.</span></label>
@@ -3042,6 +3046,17 @@ const _SOLO_GROUPS = _CN_GROUPS.filter(([k])=>k!=='research');
 // completed_page_mismatch (solo_routes.py:615, the row is written send_failed).
 const _SOLO_502_KEEP_MARKS = _CN_502_KEEP_MARKS.concat(['rulebook_failed','completed_page_mismatch']);
 let _pendingSolo = null;      // the email link's case UUID, until sign-in opens it
+// The fields a note can be read against: one line per field, [the engine's name for it, the label shown].
+// The engine holds the registry (lexicon/fields.py) and refuses a name it has not built; everything a field
+// prints on its review (category lines, not-found lines, wording lines) arrives with each item from the
+// engine, so this list is the only place this page names a field. Medicine is first and is the default.
+const _SOLO_FIELDS = [
+  ['medicine','Medicine'],
+  ['chiropractic','Chiropractic'],
+];
+// companionsolo.com's "Choose your field" links here with ?field=<name>; after sign-in the Solo page
+// opens with that field chosen. A name that is not in _SOLO_FIELDS is ignored.
+let _pendingField = null;
 let _pendingSoloBad = null;   // a ?solo= value that is not a UUID: said so after sign-in
 let _soloCase = null;         // the POST or GET body of the review on screen
 let _soloAgencyOk = false;    // Settings says the agency is confirmed
@@ -3055,6 +3070,8 @@ try{
     if(_CN_UUID.test(q.trim())){_pendingSolo=q.trim().toLowerCase();}
     else{_pendingSoloBad=q;}
   }
+  const f=(new URLSearchParams(window.location.search).get('field')||'').trim().toLowerCase();
+  if(_SOLO_FIELDS.some(x=>x[0]===f)&&f!==_SOLO_FIELDS[0][0]){_pendingField=f;}
 }catch(e){}
 
 function _soloStatus(cls,html){
@@ -3203,6 +3220,9 @@ async function submitSolo(){
   if(!/^\d{10}$/.test(npi)){_soloSetFormError('Your NPI must be exactly 10 digits.');return;}
   if(!email){_soloSetFormError('No sign-in email is on this page. Log out and sign in again.');return;}
   const body={physician_npi:npi,physician_email:email,notes:notes};
+  // Medicine is the engine's default and is sent as no field at all, as before the Hub.
+  const field=document.getElementById('solo-field').value;
+  if(field&&field!==_SOLO_FIELDS[0][0]){body.field=field;}
   const diagnosis=document.getElementById('solo-diagnosis').value.trim();
   if(diagnosis){body.diagnosis=diagnosis;}
   const comorb=document.getElementById('solo-comorb').value.split('\n').map(s=>s.trim()).filter(Boolean);
@@ -3325,6 +3345,19 @@ async function _soloReviewAgain(){
   }
 }
 
+function _soloFieldOptions(){
+  // Fills the "Your field" choice from _SOLO_FIELDS, once, when the page loads.
+  const sel=document.getElementById('solo-field');
+  if(!sel||sel.options.length){return;}
+  _SOLO_FIELDS.forEach(x=>{const o=document.createElement('option');o.value=x[0];o.textContent=x[1];sel.appendChild(o);});
+}
+_soloFieldOptions();
+function _soloWordingText(item){
+  // The engine sends each item's printed wording lines (wording_lines). An item from an engine or an
+  // archived review that predates that carries none, and falls back to its wording_flag as before.
+  if(Array.isArray(item.wording_lines)){return item.wording_lines.join('. ');}
+  return _soloFlagText(item.wording_flag);
+}
 function _soloFlagText(flag){
   // RuleHit.wording_flag (models.py:990-991): side_unstated or time_range. Anything else is shown as sent, never hidden.
   if(!flag){return '';}
@@ -3340,9 +3373,10 @@ function _soloCardHtml(prefix,item,i,m,readonly){
   // have no description for a FINDING: prefix to live in, so every card opens unmarked.
   const disp=m?m.disposition:null;
   const rider=!!(m&&m.rider);
-  const flag=_soloFlagText(item.wording_flag);
+  const flag=_soloWordingText(item);
   return '<div class="cn-signal" id="'+prefix+'-signal-'+i+'">'
     +'<div class="cn-desc">'+(i+1)+'. <span class="cn-mono">'+_escHtml(item.source_ref||'')+'</span> &nbsp;&ldquo;'+_escHtml(item.matched_span||'')+'&rdquo;</div>'
+    +(item.not_found?'<div class="cn-rationale"><strong>'+_escHtml(item.not_found)+'</strong></div>':'')
     +'<div class="cn-rationale">'+(item.guideline_source?'Source: '+_escHtml(item.guideline_source)+' &nbsp;&middot;&nbsp; ':'')+'May pertain to: '+_escHtml(item.pertain_to||'')+'</div>'
     +(flag?'<div class="cn-rationale"><em>'+_escHtml(flag)+'</em></div>':'')
     +'<div class="cn-mark">Physician\'s mark</div>'
@@ -3359,7 +3393,7 @@ function _soloItemsHtml(prefix,items,marks,readonly){
   // engine's order with their printed numbers. Nothing is re-sorted.
   const order=[],by={};
   items.forEach((it,i)=>{
-    const c=String(it.category||'(no category)');
+    const c=String(it.category_label||it.category||'(no category)');
     if(!(c in by)){by[c]=[];order.push(c);}
     by[c].push(_soloCardHtml(prefix,it,i,marks[i]||null,readonly));
   });
@@ -3841,6 +3875,7 @@ function _onLoginSuccess(session){
   else if(_pendingChartNoteBad!==null){_pendingChartNoteBad=null;openChartNote('');_cnStatus('alert-danger','The link you followed did not carry a Case ID the page can use. Paste the Case ID from the email the engine sent (Case ID: &hellip;) and press Open.');}
   // Companion Solo (Chapter S4): the ?solo=<uuid> link, opened the same way. A page carrying both links opens the Chart Note's.
   else if(_pendingSolo){const u=_pendingSolo;_pendingSolo=null;openSolo(u);}
+  else if(_pendingField){const f=_pendingField;_pendingField=null;document.getElementById('solo-field').value=f;openSolo('');}
   else if(_pendingSoloBad!==null){_pendingSoloBad=null;openSolo('');_soloStatus('alert-danger','The link you followed did not carry a Case ID the page can use. Paste the Case ID from the email the engine sent (Case ID: &hellip;) and press Open.');}
 }
 
