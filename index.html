@@ -417,6 +417,14 @@ textarea {
 /* divider */
 .divider { border: none; border-top: 1px solid var(--border); margin: 1.25rem 0; }
 
+/* Phone widths (2026-12-06): the top bar's buttons and the attestation line wrap instead of running off the screen. */
+@media (max-width: 700px) {
+  .topbar { flex-wrap: wrap; row-gap: .6rem; padding: .9rem 1rem; }
+  .tb-right { flex-wrap: wrap; justify-content: flex-end; gap: .5rem .8rem; }
+  .check-group label { white-space: normal; align-items: flex-start; }
+  .check-group input[type="checkbox"] { flex-shrink: 0; margin-top: .15rem; }
+}
+
 </style>
 </head>
 <body>
@@ -699,6 +707,8 @@ textarea {
   <button type="button" class="submit-btn" id="submitBtn" disabled onclick="handleSubmit()">
     Submit Clinical Profile to MRS Engine
   </button>
+  <button type="button" class="btn-back fos-new-case" id="newCaseBtnIntake" style="display:none;margin-left:.8rem;color:var(--navy);border-color:var(--navy);" onclick="startAnotherCase()">Start Another Case</button>
+  <div id="submitNote" role="alert" style="display:none;font-size:.85rem;line-height:1.5;color:var(--red);margin-top:.8rem;"></div>
   <div class="gate-status">
     <span id="gate_e" class="g-bad">Hypothesis needs 25 characters</span>
     <span>·</span>
@@ -736,6 +746,7 @@ textarea {
           Submit Case with Answers
         </button>
         <button type="button" class="btn-back" onclick="_backToIntake()">&#8592; Back</button>
+        <button type="button" class="btn-back fos-new-case" id="newCaseBtnClarify" style="display:none;color:var(--navy);border-color:var(--navy);" onclick="startAnotherCase()">Start Another Case</button>
       </div>
     </div>
   </div>
@@ -3846,6 +3857,8 @@ function _onLoginSuccess(session){
 
 function doLogout(){
   if(_cognitoUser){_cognitoUser.signOut();}
+  _submitNote('');
+  if(document.getElementById('submitBtn').textContent.trim()==='Try Again'){document.getElementById('submitBtn').textContent='Submit Clinical Profile to MRS Engine';}
   _cognitoUser=null;
   _idToken=null;
   _cnReset();
@@ -3910,6 +3923,14 @@ async function runPipeline(intake) {
   const transcript = (typeof transcriptAtSubmit === "string" ? transcriptAtSubmit : (transcriptBox ? transcriptBox.value : "")).trim();
   if (transcript) intake.notes = "Visit transcript or note added by the physician:" + String.fromCharCode(10) + transcript;
   const btn = document.getElementById('submitBtn');
+  const signIn = await _freshToken();
+  if (signIn !== 'ok') {
+    alert(_signInNote(signIn));
+    btn.disabled = false;
+    btn.textContent = 'Submit Clinical Profile to MRS Engine';
+    _clarifyRevive();
+    return;
+  }
   let res;
   try {
     res = await fetch(
@@ -3924,11 +3945,17 @@ async function runPipeline(intake) {
     alert('Network error — check your connection and try again.');
     btn.disabled = false;
     btn.textContent = 'Submit Clinical Profile to MRS Engine';
+    _clarifyRevive();
     return;
   }
   if (res.status === 202) {
     const data = await res.json();
     btn.textContent = 'Submitted ✓';
+    btn.disabled = true;   // the questions path had re-enabled it; a submitted case must not be sendable twice
+    const cb = document.getElementById('clarifySubmitBtn');
+    cb.disabled = true;
+    cb.textContent = 'Submitted ✓';
+    _newCaseButtons(true);
     _athenaRemember(data.case_uuid);
     showToast('Case accepted. Results will be emailed to you shortly. Case ID: ' + (data.case_uuid || ''));
   } else {
@@ -3937,7 +3964,74 @@ async function runPipeline(intake) {
     alert('Submission failed (' + detail + '). Please try again or contact support.');
     btn.disabled = false;
     btn.textContent = 'Submit Clinical Profile to MRS Engine';
+    _clarifyRevive();
   }
+}
+
+// Renews the sign-in through the sign-in library: it hands back the current token while that is still good and
+// fetches a new one when it is not. Answers 'ok', 'ended' (the sign-in itself is over) or 'unreachable'.
+function _freshToken() {
+  return new Promise(function (resolve) {
+    if (!_cognitoUser || typeof _cognitoUser.getSession !== 'function') { resolve(_idToken ? 'ok' : 'ended'); return; }
+    try {
+      _cognitoUser.getSession(function (err, session) {
+        if (err) { resolve(err.code === 'NotAuthorizedException' || /no current user|not authenticated|expired|revoked/i.test(String(err.message || err)) ? 'ended' : 'unreachable'); return; }
+        if (!session || !session.isValid()) { resolve('ended'); return; }
+        _idToken = session.getIdToken().getJwtToken();
+        resolve('ok');
+      });
+    } catch (e) { resolve('unreachable'); }
+  });
+}
+
+function _signInNote(state) {
+  return state === 'ended'
+    ? 'Your sign-in has ended. Nothing was submitted. Copy anything you need from this form, log out, sign in again, and submit.'
+    : 'Your sign-in could not be renewed. Nothing was submitted. Check your connection, then try again.';
+}
+
+function _submitNote(msg) {
+  const n = document.getElementById('submitNote');
+  n.textContent = msg;
+  n.style.display = msg ? 'block' : 'none';
+}
+
+// After a failed submit, "Submit Case with Answers" works again and the answers typed are left as they are.
+function _clarifyRevive() {
+  const cb = document.getElementById('clarifySubmitBtn');
+  cb.textContent = 'Submit Case with Answers';
+  if (_pendingQuestions.length) { _checkClarifyReady(_pendingQuestions.length); } else { cb.disabled = true; }
+}
+
+function _newCaseButtons(show) {
+  document.querySelectorAll('.fos-new-case').forEach(function (b) { b.style.display = show ? '' : 'none'; });
+}
+
+// Start Another Case: clears the patient's fields and the questions, keeps the sign-in and the NPI.
+// Section E (the visit note) is cleared and unlocked by the click handler beside the file reader below.
+function startAnotherCase() {
+  ['patientTokenInput', 'diagnosisInput', 'comorbInput', 'medsInput', 'anomalyInput', 'secE',
+   'athenaPatientInput', 'athenaVisitInput'].forEach(function (id) {
+    const el = document.getElementById(id);
+    if (el) { el.value = ''; }
+  });
+  document.getElementById('attestCheck').checked = false;
+  const panel = document.getElementById('prior-visit-panel');
+  panel.style.display = 'none';
+  panel.innerHTML = '';
+  _pendingIntake    = null;
+  _pendingQuestions = [];
+  document.getElementById('clarify-questions-container').innerHTML = '';
+  const cb = document.getElementById('clarifySubmitBtn');
+  cb.disabled = true;
+  cb.textContent = 'Submit Case with Answers';
+  document.getElementById('submitBtn').textContent = 'Submit Clinical Profile to MRS Engine';
+  _submitNote('');
+  _newCaseButtons(false);
+  countChars('diagnosisInput', 'wc_diag', 0, 200);
+  updateGate();
+  showScreen('intake-screen');
+  document.getElementById('patientTokenInput').focus();
 }
 
 (function () {
@@ -4075,8 +4169,9 @@ async function runPipeline(intake) {
     files.forEach(function (f) { chain = chain.then(function () { return readOne(f, loud, gen); }); });
     return chain.then(done, done);
   }
-  var LOCKED = "Section E is locked: this case was submitted with the text shown. To change it, press Back on the questions screen if it is showing, or log out, or reload the page.";
+  var LOCKED = "Section E is locked: this case was submitted with the text shown. To change it, press Back on the questions screen if it is showing, or Start Another Case, or log out, or reload the page.";
   var READY_LABEL = "Submit Clinical Profile to MRS Engine";
+  var RETRY_LABEL = "Try Again";
   function lock() { frozen = true; box.readOnly = true; }
   function unlock() { frozen = false; box.readOnly = false; }
   function hasFiles(e) {
@@ -4105,7 +4200,7 @@ async function runPipeline(intake) {
     }
     var back = t.closest(".btn-back");
     if (back && back.getAttribute("onclick") === "_backToIntake()") { unlock(); return; }
-    if (t.closest(".btn-logout")) {
+    if (t.closest(".btn-logout") || t.closest(".fos-new-case")) {
       generation += 1;
       reading = 0;
       unlock();
@@ -4116,7 +4211,8 @@ async function runPipeline(intake) {
   var submitBtn = document.getElementById("submitBtn");
   if (submitBtn && window.MutationObserver) {
     new MutationObserver(function () {
-      if (frozen && !submitBtn.disabled && onIntakeScreen() && submitBtn.textContent.trim() === READY_LABEL) { unlock(); }
+      var label = submitBtn.textContent.trim();
+      if (frozen && !submitBtn.disabled && onIntakeScreen() && (label === READY_LABEL || label === RETRY_LABEL)) { unlock(); }
     }).observe(submitBtn, { attributes: true, attributeFilter: ["disabled"], childList: true, characterData: true, subtree: true });
   }
   function lockedNote() { if (frozen) { say(LOCKED, true); } }
@@ -4177,6 +4273,17 @@ async function handleSubmit() {
   _pendingQuestions = [];
 
   let questions = [];
+  let clarifyFail = '';
+  _submitNote('');
+  // The sign-in token lasts a limited time and the page used to keep the one from sign-in forever (2026-12-06):
+  // a form left open past that time failed every call. Renew it before the engine is asked anything.
+  const signIn = await _freshToken();
+  if (signIn !== 'ok') {
+    _submitNote(_signInNote(signIn));
+    btn.disabled = false;
+    btn.textContent = signIn === 'ended' ? 'Submit Clinical Profile to MRS Engine' : 'Try Again';
+    return;
+  }
   try {
     const cr = await fetch(
       'https://ily73480dd.execute-api.us-east-2.amazonaws.com/prod/consultation/clarify',
@@ -4188,10 +4295,21 @@ async function handleSubmit() {
     );
     if (cr.ok) {
       const cd = await cr.json();
-      questions = cd.questions || [];
+      questions = Array.isArray(cd.questions) ? cd.questions : [];
+    } else {
+      let detail = cr.status;
+      try { const d = await cr.json(); const m = d.message || d.error; if (typeof m === 'string' && m) detail = m; } catch (_) {}
+      clarifyFail = 'The engine could not prepare its questions (' + detail + ').';
     }
   } catch (_) {
-    // clarify failure is non-fatal — proceed to pipeline
+    clarifyFail = 'The engine\'s questions could not be loaded.';
+  }
+  // A failed questions call stops here (ruled 2026-12-06): the case is not sent to the engine without them.
+  if (clarifyFail) {
+    _submitNote(clarifyFail + ' Nothing was submitted. Check the form and your connection, then press Try Again.');
+    btn.disabled = false;
+    btn.textContent = 'Try Again';
+    return;
   }
 
   if (questions.length > 0) {
